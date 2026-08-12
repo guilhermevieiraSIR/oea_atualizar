@@ -28,8 +28,10 @@ ABA_DESTINO = "Base_Esteira"
 COL_INICIO  = "A"
 COL_FIM     = "AN"
 
-CHUNK_ROWS  = 8000   # ajuste se quiser
+CHUNK_ROWS  = 8000   # gravação: linhas por bloco
+READ_CHUNK_ROWS = 5000  # leitura: linhas por bloco (payload menor = menos timeout)
 
+API_TIMEOUT = 180    # antes 60s: leitura da origem passava disso e estourava ReadTimeout
 MAX_API_RETRIES = 6
 BASE_SLEEP = 2.0
 # =====================
@@ -62,7 +64,7 @@ def auth():
     ]
     creds = Credentials.from_service_account_file(CAMINHO_CRED, scopes=scopes)
     gc = gspread.authorize(creds)
-    gc.set_timeout(60)  # falha rapido em call travada; safe_call faz o backoff
+    gc.set_timeout(API_TIMEOUT)  # falha em call travada; safe_call faz o backoff
     return gc
 
 def a1_range(c1, r1, c2, r2):
@@ -77,6 +79,51 @@ def normalize_width(rows: List[List], total_cols: int) -> List[List]:
         elif len(r) > total_cols:
             r = r[:total_cols]
         out.append(r)
+    return out
+
+def get_native(ws, rng: str, desc: str) -> List[List]:
+    """get() com valores nativos; fallback p/ gspread antigo sem parâmetros de renderização."""
+    try:
+        return safe_call(lambda: ws.get(
+            rng,
+            value_render_option="UNFORMATTED_VALUE",
+            date_time_render_option="SERIAL_NUMBER",
+        ), desc)
+    except TypeError:
+        print("ℹ️ gspread antigo → fallback sem parâmetros de renderização.")
+        return safe_call(lambda: ws.get(rng), desc)
+
+def read_rows_chunked(ws, first_row: int, last_row: int) -> List[List]:
+    """Lê first_row..last_row em blocos de READ_CHUNK_ROWS.
+
+    Payload menor por request evita o ReadTimeout na origem. Blocos vazios no meio
+    viram padding; para após 2 blocos vazios seguidos (fim real dos dados).
+    """
+    out: List[List] = []
+    pending_pad = 0
+    empty_streak = 0
+    row = first_row
+    while row <= last_row:
+        end = min(row + READ_CHUNK_ROWS - 1, last_row)
+        rng = f"{COL_INICIO}{row}:{COL_FIM}{end}"
+        t_b0 = time.time()
+        vals = get_native(ws, rng, f"leitura {rng}")
+        expected = end - row + 1
+        if vals:
+            if pending_pad:
+                out.extend([[] for _ in range(pending_pad)])
+                pending_pad = 0
+            out.extend(vals)
+            pending_pad = expected - len(vals)  # rows vazias cortadas no fim do bloco
+            empty_streak = 0
+        else:
+            pending_pad += expected
+            empty_streak += 1
+        print(f"   • Lido {rng}: {len(vals)} linhas | ⏱️ {time.time() - t_b0:.2f}s")
+        if empty_streak >= 2:
+            print("   • 2 blocos vazios seguidos → fim dos dados.")
+            break
+        row = end + 1
     return out
 
 def set_status(ws, text):
@@ -105,27 +152,13 @@ def main():
     # -------- LEITURA --------
     t_read0 = time.time()
     print("📥 Lendo cabeçalho (A3:AN3) como valores nativos…")
-    try:
-        header_rows = safe_call(lambda: ws_src.get(
-            f"{COL_INICIO}3:{COL_FIM}3",
-            value_render_option="UNFORMATTED_VALUE",
-            date_time_render_option="SERIAL_NUMBER",
-        ), "leitura cabeçalho")
-    except TypeError:
-        print("ℹ️ gspread antigo → fallback sem parâmetros de renderização.")
-        header_rows = safe_call(lambda: ws_src.get(f"{COL_INICIO}3:{COL_FIM}3"), "leitura cabeçalho")
+    header_rows = get_native(ws_src, f"{COL_INICIO}3:{COL_FIM}3", "leitura cabeçalho")
     header = header_rows[0] if header_rows else []
     total_cols = len(header) if header else 0
 
-    print("📥 Lendo dados (A4:AN) como valores nativos…")
-    try:
-        data = safe_call(lambda: ws_src.get(
-            f"{COL_INICIO}4:{COL_FIM}",
-            value_render_option="UNFORMATTED_VALUE",
-            date_time_render_option="SERIAL_NUMBER",
-        ), "leitura dados")
-    except TypeError:
-        data = safe_call(lambda: ws_src.get(f"{COL_INICIO}4:{COL_FIM}"), "leitura dados")
+    last_row = ws_src.row_count
+    print(f"📥 Lendo dados (A4:AN{last_row}) em blocos de {READ_CHUNK_ROWS} linhas…")
+    data = read_rows_chunked(ws_src, 4, last_row) if last_row >= 4 else []
 
     # Remove linhas 100% vazias ao final
     while data and all((c == "" or c is None) for c in data[-1]):
