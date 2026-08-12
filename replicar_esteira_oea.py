@@ -29,7 +29,10 @@ COL_INICIO  = "A"
 COL_FIM     = "AN"
 
 CHUNK_ROWS  = 8000   # gravação: linhas por bloco
-READ_CHUNK_ROWS = 5000  # leitura: linhas por bloco (payload menor = menos timeout)
+# leitura: linhas por bloco. Blocos grandes de proposito — no log de 12/08 os blocos
+# que voltaram vazios levaram os mesmos ~600s dos cheios, ou seja o custo e por request
+# (3 timeouts + retry), nao por payload. Menos requests = menos tempo total.
+READ_CHUNK_ROWS = 10000
 
 API_TIMEOUT = 180    # antes 60s: leitura da origem passava disso e estourava ReadTimeout
 MAX_API_RETRIES = 6
@@ -81,6 +84,9 @@ def normalize_width(rows: List[List], total_cols: int) -> List[List]:
         out.append(r)
     return out
 
+def is_blank_row(r) -> bool:
+    return all((c == "" or c is None) for c in r)
+
 def get_native(ws, rng: str, desc: str) -> List[List]:
     """get() com valores nativos; fallback p/ gspread antigo sem parâmetros de renderização."""
     try:
@@ -108,6 +114,10 @@ def read_rows_chunked(ws, first_row: int, last_row: int) -> List[List]:
         rng = f"{COL_INICIO}{row}:{COL_FIM}{end}"
         t_b0 = time.time()
         vals = get_native(ws, rng, f"leitura {rng}")
+        # celula em branco no fim do bloco volta como linha ([""]), nao como linha ausente:
+        # sem cortar isso o bloco parece cheio e o guard de fim de dados nunca dispara
+        while vals and is_blank_row(vals[-1]):
+            vals.pop()
         expected = end - row + 1
         if vals:
             if pending_pad:
