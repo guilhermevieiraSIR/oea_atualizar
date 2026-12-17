@@ -101,7 +101,7 @@ def list_month_files(drive) -> List[Tuple[str, str, str]]:
 
 
 def download_drive_file_bytes(drive, file_id: str) -> bytes:
-    request = drive.files().get_media(fileId=file_id)
+    request = drive.files().get_media(fileId=file_id, supportsAllDrives=True)
     fh = io.BytesIO()
     downloader = MediaIoBaseDownload(fh, request, chunksize=2 * 1024 * 1024)
     done = False
